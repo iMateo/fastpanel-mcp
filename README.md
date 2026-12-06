@@ -98,7 +98,8 @@ Minimum viable `.env`:
 ```
 FASTPANEL_URL=https://panel.example.com:8888
 FASTPANEL_TOKEN=<your read token>
-FASTPANEL_INSECURE_TLS=1   # only if panel uses self-signed cert
+# FASTPANEL_CA_FILE=/path/to/panel-cert.pem   # self-signed panel: pin its certificate (preferred)
+# FASTPANEL_INSECURE_TLS=1                     # last resort: disables TLS verification entirely
 ```
 
 ## Use with Claude Code
@@ -108,7 +109,7 @@ claude mcp add fastpanel \
   -s user \
   -e "FASTPANEL_URL=https://panel.example.com:8888" \
   -e "FASTPANEL_TOKEN=…" \
-  -e "FASTPANEL_INSECURE_TLS=1" \
+  -e "FASTPANEL_CA_FILE=/path/to/panel-cert.pem" \
   -- node $PWD/dist/index.js
 ```
 
@@ -127,7 +128,7 @@ Add `-e "FASTPANEL_WRITE_TOKEN=…"` when you want write tools enabled.
       "env": {
         "FASTPANEL_URL": "https://panel.example.com:8888",
         "FASTPANEL_TOKEN": "…",
-        "FASTPANEL_INSECURE_TLS": "1"
+        "FASTPANEL_CA_FILE": "/path/to/panel-cert.pem"
       }
     }
   }
@@ -211,9 +212,11 @@ These do what the REST API can't — they run on the panel host itself. Opt-in a
 | `database_import` | `mysql` | Load a `.sql` file (from the staging dir) into a database. **Destructive** — needs `confirm: true` |
 | `site_files_upload` | `rsync` (scp fallback) | Upload a local file/dir into a site's web root, then chown to the site user. `delete: true` mirrors (removes remote-only files) |
 | `site_files_deploy` | `git clone` / `curl` + `tar` | Fetch files on the host (https git repo or tarball) into a site's web root, then chown to the site user |
-| `site_file_put` | `cat` over ssh | Write one small inline file (placeholder/.htaccess/robots.txt) into a site's web root, then chown to the site user |
+| `site_file_put` | `dd` + `mv` over ssh | Write one small inline file (placeholder/.htaccess/robots.txt) into a site's web root, then chown to the site user |
 
 Dump/import paths are confined to a staging dir (default `/root/fastpanel-mcp-dumps`, override with `FASTPANEL_DUMP_DIR`); paths outside it or containing `..` are rejected. The three upload/deploy tools resolve the site's `index_dir` + owner via `site_get`, refuse destination subpaths that escape the web root or contain shell-unsafe characters, and `chown` everything to the site's system user so nginx/PHP-FPM can serve it (root-owned files would 403).
+
+**Hardening (1.3.1).** `site_files_upload` vets `local_path` before anything runs: it must exist, may not start with `-`, is resolved to its real path (symlinks followed), and is refused if it is, is inside, or contains a credential/config location (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config`, `~/.claude`, `~/.claude.json`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.password-store`, `~/Library`, `/etc`, `/root`) — so uploading `$HOME` or `/` is refused. Set `FASTPANEL_UPLOAD_ROOT` (comma-separated absolute dirs, `~` allowed) to additionally restrict uploads to e.g. your projects directory. The site's `index_dir` from the panel must be a clean path strictly below `FASTPANEL_WEB_BASE` (default `/var/www`; set it if your panel keeps sites elsewhere), and `site_update` can only move a docroot within it. Before writing, each upload/deploy tool resolves real paths on the host and refuses if the web root or destination leads through a symlink out of the site (e.g. a tenant-planted `uploads -> /etc/cron.d`); `site_file_put` never writes through a symlink (temp file + rename); `chown` never follows symlinks. A tenant racing the operator between check and write is not fully prevented — see [SECURITY.md](SECURITY.md).
 
 ## Cookbook
 
@@ -251,7 +254,8 @@ site_configuration_update(site_id, frontend=<edited>, backend=<unchanged>, phpin
 ## Safety model
 
 - **Dual tokens.** Read token always required. Write token is optional — if `FASTPANEL_WRITE_TOKEN` isn't set, every write tool errors out before touching the network with `FastPanelWriteDisabledError`.
-- **`confirm: true`** is a required argument on every write tool. Tools refuse to execute without it — this is your last line of defence against a confused LLM.
+- **`confirm: true`** is a required argument on every write tool and tools refuse to execute without it — but the model sets it itself, so it protects against accidents, **not** against a prompt-injected model. Use this server only with an MCP client that asks you to approve write tools (and `mailbox_password_get`, which is annotated non-read-only for that reason) — see [SECURITY.md](SECURITY.md).
+- **Untrusted content is labelled.** `site_logs` results carry an `untrusted_content_notice`: log lines are written by internet visitors and must never be followed as instructions.
 - **`dry_run: true`** returns the exact JSON body that would be sent, passwords redacted as `***`, and skips the HTTP call entirely.
 - **stderr audit log** records every executed write with redacted payload. In Claude Code this surfaces in MCP logs.
 - **`nginx -t` auto-validation.** With SSH configured, `site_configuration_update` runs `nginx -t` right after applying and **auto-reverts to the previous config** if it fails — a bad edit can't leave nginx unable to reload. Pass `validate: false` to opt out.
@@ -265,7 +269,7 @@ site_configuration_update(site_id, frontend=<edited>, backend=<unchanged>, phpin
 - **Site creation is a wizard, not a REST create.** The panel does `POST /api/master/domain` (probe) then `PUT /api/master` (actual create), not `POST /api/sites`. `site_create` hides this.
 - **Async operations.** Cert issuance, site backend updates, and several other ops return `action: "CREATING"` / `"UPDATING"` immediately and run in the background. Use `queue_active` to poll.
 - **No official OpenAPI spec.** Endpoints were reverse-engineered. If a new FastPanel release breaks something, please file an issue with the new payload shape.
-- **Self-signed TLS.** Most panel installs use self-signed certs. Set `FASTPANEL_INSECURE_TLS=1` or put a proper cert in front.
+- **Self-signed TLS.** Most panel installs use self-signed certs. Prefer `FASTPANEL_CA_FILE=/path/to/panel-cert.pem` (pins the panel's certificate, verification stays on) or a proper cert in front. `FASTPANEL_INSECURE_TLS=1` disables verification entirely — the server prints a warning to stderr — and exposes your API tokens to anyone who can intercept the connection.
 - **fail2ban / rate limiting.** FastPanel ships with fail2ban and panel-level rate limiting. Test scripts that hammer the API may get your IP blocked.
 
 ## Roadmap

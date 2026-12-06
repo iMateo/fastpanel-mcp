@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-06
+
+Security release. **39 tools** (unchanged). See [SECURITY.md](SECURITY.md) for the trust model.
+
+### Security
+
+- **Option injection in `site_files_upload` (High).** A `local_path` starting with `-` (e.g.
+  `--rsh=/path/cmd`) was passed to `rsync`/`scp` as an option and could execute an arbitrary
+  local command. Both now receive `--` before positional arguments; `local_path` starting with
+  `-` is rejected; the path is resolved to an absolute path (rsync trailing-slash semantics
+  preserved) and must exist. Reported by Dmitry Sergeev (GitHub issue #1).
+- **Local file exfiltration via `site_files_upload` (High).** `local_path` was unrestricted, so
+  a prompt-injected model could publish `~/.ssh` keys or client configs into a public web root.
+  The real (symlink-resolved) path is now refused if it is, is inside, or contains a
+  credential/config location (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`,
+  `~/.docker`, `~/.config`, `~/.claude`, `~/.claude.json`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+  `~/.git-credentials`, `~/.password-store`, `~/Library`, `/etc`, `/root`, `/private/etc`,
+  `/var/root`). New optional allowlist `FASTPANEL_UPLOAD_ROOT`.
+- **Web-root confinement trusted panel data (Medium).** `index_dir` must now be a clean
+  absolute path (safe characters, no `.`/`..`, no segment starting with `-`) strictly below
+  `FASTPANEL_WEB_BASE` (new, default `/var/www`); the owner username and database names are
+  validated too. `site_update` can no longer point a docroot outside the web base.
+- **Root followed tenant-controlled symlinks (Medium).** `site_file_put`, `site_files_upload`
+  and `site_files_deploy` run a remote preflight that resolves real paths and refuses if the
+  web root or destination leads through a symlink out of the site, re-checked after `mkdir`.
+  `site_file_put` refuses a symlink/non-regular target and writes via an `O_EXCL` temp file
+  renamed into place; `chown` uses `-h -P`; deploy extracts with `--no-same-owner
+  --no-same-permissions`. A residual check-then-write race is documented in SECURITY.md.
+- **`mailbox_password_get` was annotated read-only (Medium).** It returns a plaintext secret;
+  it now has `readOnlyHint: false` so MCP clients ask for approval instead of auto-approving.
+- **Untrusted log content (Low/Medium).** `site_logs` results carry an
+  `untrusted_content_notice`; the tool description warns that logs are attacker-writable.
+- **TLS verification (Medium, config).** `.env.example` no longer enables
+  `FASTPANEL_INSECURE_TLS=1`; the server warns on stderr when it is set. New
+  `FASTPANEL_CA_FILE` pins a self-signed panel certificate with verification kept on.
+- **Argument hygiene (Low).** rsync's `-e` string quotes values containing spaces/quotes;
+  `FASTPANEL_SSH_PORT` / timeouts must be sane integers; `FASTPANEL_SSH_HOST` / `_USER` may not
+  start with `-` or contain whitespace; `site_doctor` passes `--` to `stat`/`dirname`/
+  `systemctl` and syntax-checks `index_dir`; `site_backend_update` redacts environment values
+  (`KEY=***`) in logs and dry-run previews.
+- **Dependencies.** `@modelcontextprotocol/sdk` ^1.32.2, `undici` ^7.30.5, `zod` ^4.6.7
+  (`npm audit --omit=dev`: 0 vulnerabilities).
+
+### Added
+
+- `npm test` — Node built-in test runner suite (`test/*.test.mjs`), including a regression
+  test that runs real `rsync` against the upload argv and integration tests of the remote
+  preflight scripts against planted symlinks.
+- `SECURITY.md`.
+
 ## [1.3.0] - 2026-11-12
 
 Mailbox management with an optional local password store. **39 tools** total.

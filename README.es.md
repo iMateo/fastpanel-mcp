@@ -100,7 +100,8 @@ cp .env.example .env
 ```
 FASTPANEL_URL=https://panel.example.com:8888
 FASTPANEL_TOKEN=<tu token de lectura>
-FASTPANEL_INSECURE_TLS=1   # solo si el panel usa un certificado autofirmado
+# FASTPANEL_CA_FILE=/path/to/panel-cert.pem   # panel autofirmado: fijar su certificado (preferido)
+# FASTPANEL_INSECURE_TLS=1                     # último recurso: desactiva por completo la verificación TLS
 ```
 
 ## Uso con Claude Code
@@ -110,7 +111,7 @@ claude mcp add fastpanel \
   -s user \
   -e "FASTPANEL_URL=https://panel.example.com:8888" \
   -e "FASTPANEL_TOKEN=…" \
-  -e "FASTPANEL_INSECURE_TLS=1" \
+  -e "FASTPANEL_CA_FILE=/path/to/panel-cert.pem" \
   -- node $PWD/dist/index.js
 ```
 
@@ -129,7 +130,7 @@ Añade `-e "FASTPANEL_WRITE_TOKEN=…"` cuando quieras activar las herramientas 
       "env": {
         "FASTPANEL_URL": "https://panel.example.com:8888",
         "FASTPANEL_TOKEN": "…",
-        "FASTPANEL_INSECURE_TLS": "1"
+        "FASTPANEL_CA_FILE": "/path/to/panel-cert.pem"
       }
     }
   }
@@ -213,9 +214,11 @@ Estas hacen lo que la API REST no puede — se ejecutan directamente en el host 
 | `database_import` | `mysql` | Cargar un archivo `.sql` (del directorio de staging) en una base de datos. **Destructivo** — requiere `confirm: true` |
 | `site_files_upload` | `rsync` (fallback scp) | Subir un archivo/directorio local a la raíz web de un sitio, luego hacer chown al usuario del sitio. `delete: true` sincroniza (elimina archivos solo remotos) |
 | `site_files_deploy` | `git clone` / `curl` + `tar` | Obtener archivos en el host (repositorio git https o tarball) en la raíz web de un sitio, luego hacer chown al usuario del sitio |
-| `site_file_put` | `cat` sobre ssh | Escribir un archivo pequeño en línea (placeholder/.htaccess/robots.txt) en la raíz web de un sitio, luego hacer chown al usuario del sitio |
+| `site_file_put` | `dd` + `mv` sobre ssh | Escribir un archivo pequeño en línea (placeholder/.htaccess/robots.txt) en la raíz web de un sitio, luego hacer chown al usuario del sitio |
 
 Las rutas de volcado/importación están confinadas a un directorio de staging (por defecto `/root/fastpanel-mcp-dumps`, anulable con `FASTPANEL_DUMP_DIR`); las rutas fuera de él o que contengan `..` son rechazadas. Las tres herramientas de subida/despliegue resuelven el `index_dir` y el propietario del sitio mediante `site_get`, rechazan las subrutas de destino que escapan de la raíz web o contienen caracteres inseguros para el shell, y aplican `chown` de todo al usuario del sistema del sitio para que nginx/PHP-FPM pueda servirlo (los archivos propiedad de root devolverían 403).
+
+**Endurecimiento (1.3.1).** `site_files_upload` valida `local_path` antes de ejecutar nada: debe existir, no puede empezar por `-`, se resuelve a su ruta real (siguiendo symlinks) y se rechaza si es, está dentro o contiene una ubicación de credenciales/configuración (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config`, `~/.claude`, `~/.claude.json`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.password-store`, `~/Library`, `/etc`, `/root`) — así que no se puede subir `$HOME` ni `/`. `FASTPANEL_UPLOAD_ROOT` (directorios absolutos separados por comas, `~` permitido) restringe además las subidas. El `index_dir` del sitio debe ser una ruta limpia estrictamente bajo `FASTPANEL_WEB_BASE` (por defecto `/var/www`), y `site_update` solo puede mover la raíz web dentro de él. Antes de escribir, las herramientas resuelven rutas reales en el host y se niegan si la raíz web o el destino salen del sitio a través de un symlink; `site_file_put` nunca escribe a través de un symlink; `chown` no sigue symlinks. Una carrera entre la comprobación y la escritura no queda totalmente excluida — ver [SECURITY.md](SECURITY.md).
 
 ## Recetario
 
@@ -253,7 +256,8 @@ site_configuration_update(site_id, frontend=<edited>, backend=<unchanged>, phpin
 ## Modelo de seguridad
 
 - **Doble token.** El token de lectura es siempre obligatorio. El token de escritura es opcional — si `FASTPANEL_WRITE_TOKEN` no está definido, cada herramienta de escritura falla antes de tocar la red con `FastPanelWriteDisabledError`.
-- **`confirm: true`** es un argumento obligatorio en cada herramienta de escritura. Las herramientas se niegan a ejecutarse sin él — es tu última línea de defensa contra un LLM confundido.
+- **`confirm: true`** es un argumento obligatorio en cada herramienta de escritura y sin él no se ejecutan. Pero lo pone el propio modelo, así que protege contra accidentes, **no** contra un modelo manipulado por prompt injection. Usa este servidor solo con un cliente MCP que te pida aprobar las herramientas de escritura (y `mailbox_password_get`, anotada como no read-only por ese motivo) — ver [SECURITY.md](SECURITY.md).
+- **El contenido no confiable se marca.** Los resultados de `site_logs` incluyen `untrusted_content_notice`: las líneas de log las escriben visitantes de internet y nunca deben seguirse como instrucciones.
 - **`dry_run: true`** devuelve el cuerpo JSON exacto que se enviaría, con contraseñas redactadas como `***`, y omite por completo la llamada HTTP.
 - **El registro de auditoría en stderr** registra cada escritura ejecutada con la carga útil redactada. En Claude Code esto aparece en los registros de MCP.
 - **Autovalidación con `nginx -t`.** Con SSH configurado, `site_configuration_update` ejecuta `nginx -t` justo después de aplicar y **revierte automáticamente a la configuración anterior** si falla — una edición incorrecta no puede dejar nginx sin poder recargar. Pasa `validate: false` para omitirlo.
@@ -267,7 +271,7 @@ site_configuration_update(site_id, frontend=<edited>, backend=<unchanged>, phpin
 - **La creación de sitios es un asistente, no una creación REST.** El panel hace `POST /api/master/domain` (sonda) y luego `PUT /api/master` (creación real), no `POST /api/sites`. `site_create` oculta esto.
 - **Operaciones asíncronas.** La emisión de certificados, las actualizaciones del backend del sitio y varias otras operaciones devuelven `action: "CREATING"` / `"UPDATING"` inmediatamente y se ejecutan en segundo plano. Usa `queue_active` para sondear.
 - **Sin especificación OpenAPI oficial.** Los endpoints fueron obtenidos por ingeniería inversa. Si una nueva versión de FastPanel rompe algo, por favor abre un issue con la nueva forma de la carga útil.
-- **TLS autofirmado.** La mayoría de las instalaciones del panel usan certificados autofirmados. Define `FASTPANEL_INSECURE_TLS=1` o coloca un certificado adecuado delante.
+- **TLS autofirmado.** La mayoría de las instalaciones del panel usan certificados autofirmados. Preferiblemente define `FASTPANEL_CA_FILE=/path/to/panel-cert.pem` (fija el certificado del panel, la verificación sigue activa) o coloca un certificado adecuado delante. `FASTPANEL_INSECURE_TLS=1` desactiva la verificación por completo (el servidor avisa por stderr) y expone tus tokens a ataques MITM.
 - **fail2ban / limitación de velocidad.** FastPanel incluye fail2ban y limitación de velocidad a nivel de panel. Los scripts de prueba que bombardean la API pueden hacer que tu IP quede bloqueada.
 
 ## Hoja de ruta

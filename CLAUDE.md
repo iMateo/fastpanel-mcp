@@ -4,19 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An MCP (Model Context Protocol) server that exposes a FastPanel 2 hosting panel's REST API as tools. It runs over stdio and is consumed by Claude Code, Claude Desktop, Cursor, etc. The entire server is ~850 lines across four `src/` files.
+An MCP (Model Context Protocol) server that exposes a FastPanel 2 hosting panel's REST API as tools. It runs over stdio and is consumed by Claude Code, Claude Desktop, Cursor, etc. The server is ~2.5k lines across `src/` (plus `test/`).
 
 ## Commands
 
 ```bash
 pnpm build        # tsc → dist/ (the published artifact; bin is dist/index.js)
-pnpm typecheck    # tsc --noEmit — run this to validate changes; there is no test suite
+pnpm typecheck    # tsc --noEmit — run this to validate changes
+pnpm test         # tsc + node --test test/*.test.mjs (imports dist/; no network, needs local rsync + GNU coreutils)
 pnpm dev          # tsx watch src/index.ts — hot-reload for local iteration
 pnpm inspect      # MCP Inspector GUI against dist/index.js
 pnpm start        # node dist/index.js
 ```
 
-There are no unit tests and no linter. The only runtime check is `scripts/smoke.mjs`, which spawns the built server, runs `initialize` → `tools/list`, and calls the read tools against a live panel:
+Unit/regression tests live in `test/*.test.mjs` (Node's built-in runner, they import from `dist/`): local-path policy, web-root/owner/DB validators, env redaction, a real-`rsync` regression test for the `--rsh=` option injection (GitHub issue #1), and the remote symlink-preflight scripts executed locally with `sh` against planted symlinks. There is no linter. The live runtime check is `scripts/smoke.mjs`, which spawns the built server, runs `initialize` → `tools/list`, and calls the read tools against a live panel:
 
 ```bash
 FASTPANEL_URL=… FASTPANEL_TOKEN=… node scripts/smoke.mjs
@@ -26,12 +27,14 @@ Always `pnpm build` before running smoke or inspect — they execute `dist/`, no
 
 ## Architecture
 
-Five layers, registered in `index.ts:main()`:
+Five layers, registered in `index.ts:main()`, plus two pure helper modules (`guards.ts`, `localpath.ts`):
 
-- **`config.ts`** — `loadConfig()` reads env (`FASTPANEL_URL`, `FASTPANEL_TOKEN`, optional `FASTPANEL_WRITE_TOKEN`, `FASTPANEL_PASSWORD_STORE`, `FASTPANEL_INSECURE_TLS`, `FASTPANEL_TIMEOUT_MS`, and the optional `FASTPANEL_SSH_*` block) and throws on missing required vars. The dual-token split lives here: `writeToken` is `null` when unset; `ssh` is `null` until `FASTPANEL_SSH_HOST` is set.
+- **`config.ts`** — `loadConfig()` reads env (`FASTPANEL_URL`, `FASTPANEL_TOKEN`, optional `FASTPANEL_WRITE_TOKEN`, `FASTPANEL_PASSWORD_STORE`, `FASTPANEL_INSECURE_TLS`, `FASTPANEL_CA_FILE`, `FASTPANEL_TIMEOUT_MS`, `FASTPANEL_WEB_BASE`, `FASTPANEL_UPLOAD_ROOT`, and the optional `FASTPANEL_SSH_*` block) and throws on missing required vars or malformed values (non-integer port/timeouts, SSH host/user starting with `-` or containing whitespace). `index.ts` warns on **stderr** (never stdout — that is the MCP channel) when `FASTPANEL_INSECURE_TLS=1`. The dual-token split lives here: `writeToken` is `null` when unset; `ssh` is `null` until `FASTPANEL_SSH_HOST` is set.
 - **`client.ts`** — `FastPanelClient` wraps `undici` with one persistent `Agent`. `get()` uses the read token; `post/patch/put/delete()` set `requiresWrite:true` and use the write token, throwing `FastPanelWriteDisabledError` if it's null. `>=400` responses throw `FastPanelError` carrying status + parsed body.
-- **`ssh.ts`** — `SshClient` shells out to the operator's own `ssh` (via `execFile`, no library dep, no local shell) to run commands on the panel host. Opt-in and host-agnostic — nothing about a specific server is baked in; host/user/port/key all come from `FASTPANEL_SSH_*`. `exec()` resolves with stdout/stderr/exit code (does not throw on non-zero, so callers can read e.g. `nginx -t` failures); throws `SshDisabledError` when SSH is unconfigured. `upload()` pushes a local file/dir with `rsync` (scp fallback if local rsync is missing; `--delete` is rsync-only) and `putContent()` streams an inline buffer into a remote file via `cat` over `spawn` — both reuse the same connection options as `exec()` and never route bytes through the model for the rsync path. Dynamic values interpolated into remote commands MUST go through `shq()`.
+- **`ssh.ts`** — `SshClient` shells out to the operator's own `ssh` (via `execFile`, no library dep, no local shell) to run commands on the panel host. Opt-in and host-agnostic — nothing about a specific server is baked in; host/user/port/key all come from `FASTPANEL_SSH_*`. `exec()` resolves with stdout/stderr/exit code (does not throw on non-zero, so callers can read e.g. `nginx -t` failures); throws `SshDisabledError` when SSH is unconfigured. `upload()` pushes a local file/dir with `rsync` (scp fallback if local rsync is missing; `--delete` is rsync-only); its argv comes from the exported `buildRsyncArgs()`/`buildScpArgs()`, which put `--` before the positional paths — without it a `local_path` like `--rsh=cmd` runs a local command — and `rsyncRemoteShell()` quotes `-e` elements for rsync's own splitter. `execWithInput()` runs a remote command with a buffer on stdin (used by `site_file_put`). Both reuse the same connection options as `exec()` and never route bytes through the model for the rsync path. Dynamic values interpolated into remote commands MUST go through `shq()`.
 - **`vault.ts`** — `PasswordStore`, the opt-in local vault for mailbox passwords (`FASTPANEL_PASSWORD_STORE=keychain`, macOS only; `config.passwordStore` is `null` otherwise). Shells out to `/usr/bin/security` — no dependency. Writes go through `security -i` on **stdin** with the secret hex-encoded (`-X`), so a password never appears in argv and needs no quoting; the address is the only interpolated attribute and must pass `SAFE_ATTR`. Entries are keyed service=`fastpanel-mcp:<panel host>`, account=mailbox address. `get()` returns `null` on exit 44 (no entry). A vault failure must never fail a tool whose panel write already succeeded — see `rememberPassword()` in `tools.ts`.
+- **`guards.ts`** — pure validators and remote-script builders: `validateWebRoot()` (clean absolute path strictly below `FASTPANEL_WEB_BASE`), `validateOwner()`, `validateDbName()`, `redactEnv()`, and the symlink-preflight shell scripts (`buildDirPrepScript`, `buildOwnershipFixScript`, `buildDeployInstallScript`, `buildFilePutScript`). Panel data (`index_dir`, `owner.username`, DB names) is untrusted input. The preflight resolves real paths on the host (`realpath -e/-m`) and refuses (exit 97) if the web root or destination leads through a symlink out of the site; it is re-run after `mkdir`. It is check-then-act — the residual race is documented in `SECURITY.md`.
+- **`localpath.ts`** — local-path policy for `site_files_upload`: rejects a leading `-`, absolutises while keeping rsync's trailing slash, requires existence, and refuses (after `realpath`) credential/config locations, anything inside them, and any ancestor of them (`$HOME`, `/`); optional allowlist `FASTPANEL_UPLOAD_ROOT`. Pure helpers take `home` as a parameter for tests.
 - **`tools.ts`** — `registerTools(server, client, ssh, vault)` registers every tool. This is where all FastPanel API knowledge lives.
 
 ### How a tool is built
@@ -46,7 +49,9 @@ Every mutating tool takes `confirm: boolean` and `dry_run: boolean` and routes t
 2. `dry_run:false` + `confirm:false` → **throws**, refusing to execute.
 3. `confirm:true` → proceeds.
 
-Additionally: writes require the write token (enforced in the client), every executed write is logged to **stderr** via `logWrite()`, and any payload containing `password`/`secret` keys must be passed through `redactPasswords()` before it appears in a dry-run preview or log. When adding a write tool, preserve all of these.
+Additionally: writes require the write token (enforced in the client), every executed write is logged to **stderr** via `logWrite()`, and any payload containing `password`/`secret` keys must be passed through `redactPasswords()` before it appears in a dry-run preview or log (env-var lists go through `redactEnv()`). When adding a write tool, preserve all of these.
+
+`confirm` is **not** a security boundary — the model sets it itself (see `SECURITY.md`). Real controls are input validation in the handler (treat model args AND panel data as hostile), MCP annotations that make clients ask a human (`ANN_SECRET_READ` for tools that return secrets, never `ANN_READ`), and the `untrusted_content_notice` field on results that carry third-party text (`site_logs`).
 
 ## FastPanel API quirks (reverse-engineered — there is no OpenAPI spec)
 
@@ -65,7 +70,7 @@ These are load-bearing; they were discovered from the panel's SPA bundle and liv
 - **PHP versions are dotless enums:** `"74"`, `"80"`, `"82"`, `"83"`, `"84"`.
 - **Backend updates use the backend id, not the site id:** `PUT /api/sites/backend/{backend_id}` where `backend_id = main_backend.id` from `site_get` — passing a site id 404s. `site_backend_update` takes a site id and resolves the backend id internally.
 - **Document root lives on the site, not the backend:** nginx renders `root` from `site.index_dir`. `site_backend_update` does NOT change it; `site_update` (PUT `/api/sites/{id}`) does. The `index_dir` write path is reverse-engineered and unverified — see the tool's warning.
-- **Uploaded web-root files MUST be owned by the site's system user, not root.** The web root is `site.index_dir`; the owning user is `site.owner.username` (both from `site_get`, unwrap `.data`). The file-upload tools (`site_files_upload`/`site_files_deploy`/`site_file_put`) SSH in as root, so they always `chown -R <owner>:<owner>` after writing — root-owned files under the web root get 403'd by nginx/PHP-FPM. They also reject destination subpaths that escape `index_dir` or contain shell-unsafe characters (the remote path is shell-expanded by rsync/git).
+- **Uploaded web-root files MUST be owned by the site's system user, not root.** The web root is `site.index_dir`; the owning user is `site.owner.username` (both from `site_get`, unwrap `.data`). The file-upload tools (`site_files_upload`/`site_files_deploy`/`site_file_put`) SSH in as root, so they always `chown -R -h -P <owner>:<owner>` after writing (never following symlinks) — root-owned files under the web root get 403'd by nginx/PHP-FPM. They also reject destination subpaths that escape `index_dir` or contain shell-unsafe characters (the remote path is shell-expanded by rsync/git), and run the `guards.ts` symlink preflight before writing. `site_file_put` writes via an `O_EXCL` temp file (`dd conv=excl`, born 0644) renamed into place with `mv -T`, never `cat >` / `chmod` on the final path. The remote host needs GNU coreutils (`realpath -e/-m`, `mv -T`).
 - **`site_configuration_update` — the API requires all three** of `frontend`/`backend`/`phpini`, but the tool now accepts partial input and back-fills omitted blocks from `site_configuration_get`. The first manual update flips the site to `manual_changes=true` server-side, after which FastPanel stops auto-managing the 443 block, HTTP→HTTPS redirect, and LE renewal locations. Bad syntax can take down the site or the whole nginx/apache service. As of 1.2.0 the tool snapshots the current config, and — when SSH is configured and `validate` is true (default) — runs `nginx -t` after applying and **auto-reverts to the snapshot** if it fails (post-flight, since `nginx -t` reads the written vhost file). Without SSH there is no validation, so `dry_run` preview + manual review is still the only safety net there.
 
 ## Adding a tool
@@ -74,7 +79,7 @@ These are load-bearing; they were discovered from the panel's SPA bundle and liv
 2. Reads call `client.get()`; writes call `client.post/put/patch/delete()`, take `confirm`+`dry_run`, and go through `writeGuard()`.
 3. Encode any non-obvious API behavior in the tool's `description` string — that text is the LLM's only documentation at runtime.
 4. Keep the `README.md` tool tables and the tool count (currently 39) in sync.
-5. `pnpm build && pnpm typecheck`, then smoke-test against a panel if it's a read tool.
+5. `pnpm build && pnpm typecheck && pnpm test`, then smoke-test against a panel if it's a read tool.
 
 ## Project conventions
 
