@@ -40,7 +40,10 @@ Only the latest release line receives security fixes. Currently: **1.3.x**. Run 
   for a symlink in the short window between the check and the write (or during `rsync`/`tar`/
   `find -exec chmod`) can still redirect a root write. Fully closing this requires performing
   the write as the site user, which is not implemented.
-- `chown -R` / `chmod` over a tree also rely on the kernel's `fs.protected_hardlinks=1`
+- The upload/deploy tools only `chown`/`chmod` entries whose ctime is newer than a root-only
+  marker created before the transfer. A tenant file changed in the ~1–2 s before the transfer
+  or while it runs is normalised too (owner = site user, files 644, dirs 755).
+- `chown` / `chmod` over the transferred files also rely on the kernel's `fs.protected_hardlinks=1`
   (the default on current Linux distributions) so a tenant cannot hardlink a root-owned
   file into their web root.
 - The scp fallback (used only when no local `rsync` exists) follows symlinks *inside* an

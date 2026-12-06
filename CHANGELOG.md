@@ -20,12 +20,16 @@ Security release. **39 tools** (unchanged). See [SECURITY.md](SECURITY.md) for t
   The real (symlink-resolved) path is now refused if it is, is inside, or contains a
   credential/config location (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`,
   `~/.docker`, `~/.config`, `~/.claude`, `~/.claude.json`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
-  `~/.git-credentials`, `~/.password-store`, `~/Library`, `/etc`, `/root`, `/private/etc`,
-  `/var/root`). New optional allowlist `FASTPANEL_UPLOAD_ROOT`.
+  `~/.git-credentials`, `~/.gitconfig`, `~/.password-store`, `~/.local/share/keyrings`,
+  `~/.terraform.d`, `~/.vault-token`, shell history/rc files (`~/.bash_history`,
+  `~/.zsh_history`, `~/.bashrc`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.profile`),
+  `~/Library`, `/etc`, `/root`, `/private/etc`, `/var/root`). New optional allowlist
+  `FASTPANEL_UPLOAD_ROOT`.
 - **Web-root confinement trusted panel data (Medium).** `index_dir` must now be a clean
   absolute path (safe characters, no `.`/`..`, no segment starting with `-`) strictly below
   `FASTPANEL_WEB_BASE` (new, default `/var/www`); the owner username and database names are
-  validated too. `site_update` can no longer point a docroot outside the web base.
+  validated too. `site_update` can no longer point a docroot outside the site owner's home
+  (`<FASTPANEL_WEB_BASE>/<owner.username>/`) — another tenant's directory is refused.
 - **Root followed tenant-controlled symlinks (Medium).** `site_file_put`, `site_files_upload`
   and `site_files_deploy` run a remote preflight that resolves real paths and refuses if the
   web root or destination leads through a symlink out of the site, re-checked after `mkdir`.
@@ -47,12 +51,60 @@ Security release. **39 tools** (unchanged). See [SECURITY.md](SECURITY.md) for t
 - **Dependencies.** `@modelcontextprotocol/sdk` ^1.32.2, `undici` ^7.30.5, `zod` ^4.6.7
   (`npm audit --omit=dev`: 0 vulnerabilities).
 
+### Fixed
+
+- **SSH-backed write tools bypassed the write-token gate.** `site_file_put`,
+  `site_files_upload`, `site_files_deploy`, `database_dump` and `database_import` only use SSH,
+  so the REST client's `FASTPANEL_WRITE_TOKEN` check never ran and they executed without it.
+  They now fail closed with the same `FastPanelWriteDisabledError`; a `dry_run` preview still
+  works without the token (as for REST writes).
+- **`site_update` / `site_ssl_update` dropped manual mode.** `site_update` always sent
+  `manual_changes:false` and `site_ssl_update` defaulted it to `false`, so on a site in manual
+  mode the panel regenerated the vhost and discarded hand-written nginx config. Both now read
+  the site and resend its CURRENT `manual_changes` unless the caller passes one explicitly
+  (`site_update` gained the optional parameter; `site_ssl_update`'s is optional with no
+  default). If the panel does not report the field, they refuse instead of guessing. The value
+  is shown in the dry-run preview.
+- **`site_files_upload` rewrote the whole destination tree.** It ran `chown -R` and
+  `chmod 755/644` over everything under the destination, so a tenant's `secret.env` (600) or
+  `run.sh` (750) became 644 after uploading an unrelated file. Now only entries the transfer
+  created or replaced (ctime newer than a root-only marker created before the transfer, outside
+  the web root) plus directories it created are chowned/normalised; untouched files keep their
+  owner and mode. A directory that only gained/lost entries (including via `delete:true`) is
+  still set to 755 and chowned.
+- **`site_files_deploy`** likewise chowned the whole destination (`chown -R`); it now chowns
+  only what tar wrote and the directories it created, and no longer leaves the intermediate
+  directory of a nested `dest_subpath` (`a` for `a/b`) owned by root. `site_file_put` chowns
+  only directories it created instead of `chown -R` on the first path segment.
+- **Intermittent `other side closed` on REST writes.** undici reused keep-alive connections
+  that the panel had already closed, so roughly every third request in a process could fail —
+  for a write, without knowing whether it applied. Every request now uses a fresh connection
+  (`connection: close`); a GET (and only a GET) is retried once after a socket error. Writes
+  are never retried.
+- **Test suite on macOS.** The remote-preflight tests need GNU coreutils and are now skipped
+  with a reason on hosts without them instead of failing; the local-path test uses
+  `/etc/hosts` (present on Linux and macOS).
+
 ### Added
 
 - `npm test` — Node built-in test runner suite (`test/*.test.mjs`), including a regression
   test that runs real `rsync` against the upload argv and integration tests of the remote
-  preflight scripts against planted symlinks.
+  preflight scripts against planted symlinks, tool-handler tests with fake client/SSH objects
+  (write-token gating, `manual_changes`, docroot confinement), and a localhost HTTP test for
+  connection handling.
 - `SECURITY.md`.
+
+### Known issues
+
+- **`site_update` does not change `index_dir`.** Verified on a live panel: the
+  `PUT /api/sites/{id}` returns 200 but the document root stays the same — the panel's real
+  write path for the docroot is a different, not yet identified request. Use the panel UI to
+  move a docroot and check `site_get` after any `site_update` call.
+- **Residual symlink race (TOCTOU) in the file tools** — check-then-write; a tenant who swaps a
+  path component for a symlink between the check and the write can still redirect a root
+  write. See [SECURITY.md](SECURITY.md).
+- The ctime-based selection in `site_files_upload`/`site_files_deploy` also normalises tenant
+  files changed in the ~1–2 s before the transfer or concurrently with it.
 
 ## [1.3.0] - 2026-11-12
 
