@@ -100,6 +100,8 @@ export class SshClient {
    * (delta transfer, preserves nothing destructive by default), falling back to `scp -r`
    * if the local `rsync` binary is missing. `delete:true` mirrors the source (rsync only).
    * The bytes never pass through this process — rsync/scp stream them directly.
+   * `localPath` must already be vetted by prepareLocalUpload() (absolute, policy-checked);
+   * the argv builders still put `--` before it as a second line of defence.
    */
   async upload(
     localPath: string,
@@ -107,12 +109,8 @@ export class SshClient {
     opts: { delete?: boolean } = {},
   ): Promise<SshResult> {
     const ssh = this.requireSsh();
-    const remoteShell = ["ssh", ...this.connectOpts(ssh)].join(" ");
     const target = `${ssh.user}@${ssh.host}:${remoteDest}`;
-
-    const rsyncArgs = ["-az", "--stats", "-e", remoteShell];
-    if (opts.delete) rsyncArgs.push("--delete");
-    rsyncArgs.push(localPath, target);
+    const rsyncArgs = buildRsyncArgs(rsyncRemoteShell(this.connectOpts(ssh)), localPath, target, !!opts.delete);
 
     try {
       return await this.run("rsync", rsyncArgs);
@@ -125,8 +123,7 @@ export class SshClient {
           "delete:true needs rsync, but no local `rsync` was found. Install rsync, or upload without delete.",
         );
       }
-      const scpArgs = [...this.connectOptsForScp(ssh), "-r", localPath, target];
-      return this.run("scp", scpArgs);
+      return this.run("scp", buildScpArgs(this.connectOptsForScp(ssh), localPath, target));
     }
   }
 
@@ -139,13 +136,14 @@ export class SshClient {
   }
 
   /**
-   * Write `content` to `remotePath` on the host by streaming it into `cat` over ssh.
-   * For a single small file (the bytes DO pass through this process, so keep it small —
-   * use upload() for anything large). Does not create parent dirs; mkdir -p first via exec().
+   * Run `remoteCommand` on the host with `content` streamed to its stdin. Used by
+   * site_file_put, whose remote script writes stdin to a file after its symlink preflight.
+   * The bytes DO pass through this process, so keep them small — use upload() for anything
+   * large. Resolves with the exit code like exec(); rejects only on transport failure.
    */
-  async putContent(content: Buffer, remotePath: string): Promise<SshResult> {
+  async execWithInput(remoteCommand: string, content: Buffer): Promise<SshResult> {
     const ssh = this.requireSsh();
-    const args = this.sshArgs(ssh, `cat > ${shq(remotePath)}`);
+    const args = this.sshArgs(ssh, remoteCommand);
 
     return new Promise<SshResult>((resolve, reject) => {
       const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -203,6 +201,38 @@ export class SshClient {
       );
     });
   }
+}
+
+/**
+ * Quote one argv element for rsync's `-e` string. rsync splits that string itself (no shell):
+ * on spaces, honouring single/double quotes, with a doubled quote char meaning a literal one.
+ * Plain values are left as-is so the common case is byte-identical to before (and to what
+ * openrsync expects); only values with whitespace or quotes get wrapped.
+ */
+export function rsyncShellQuote(arg: string): string {
+  return /[\s'"]/.test(arg) ? `'${arg.replace(/'/g, "''")}'` : arg;
+}
+
+/** The `-e` value for rsync: `ssh <connection options>`, each element quoted for rsync's parser. */
+export function rsyncRemoteShell(connectOpts: string[]): string {
+  return ["ssh", ...connectOpts].map(rsyncShellQuote).join(" ");
+}
+
+/**
+ * argv for `rsync`. The `--` is load-bearing: without it a local path such as
+ * `--rsh=/path/cmd` is parsed as an option and overrides `-e`, executing an arbitrary local
+ * command (GitHub issue #1). test/ssh-argv.test.mjs runs real rsync against this.
+ */
+export function buildRsyncArgs(remoteShell: string, localPath: string, target: string, del: boolean): string[] {
+  const args = ["-az", "--stats", "-e", remoteShell];
+  if (del) args.push("--delete");
+  args.push("--", localPath, target);
+  return args;
+}
+
+/** argv for the scp fallback; `--` for the same reason as buildRsyncArgs. */
+export function buildScpArgs(connectOpts: string[], localPath: string, target: string): string[] {
+  return [...connectOpts, "-r", "--", localPath, target];
 }
 
 /** Single-quote a value for safe interpolation into a remote shell command. */

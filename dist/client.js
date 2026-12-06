@@ -22,7 +22,12 @@ export class FastPanelClient {
     constructor(config) {
         this.config = config;
         this.dispatcher = new Agent({
-            connect: { rejectUnauthorized: !config.insecureTls },
+            // FASTPANEL_CA_FILE pins a self-signed panel cert while keeping verification on;
+            // FASTPANEL_INSECURE_TLS=1 turns verification off entirely (index.ts warns on stderr).
+            connect: {
+                rejectUnauthorized: !config.insecureTls,
+                ...(config.caPem ? { ca: config.caPem } : {}),
+            },
             headersTimeout: config.timeoutMs,
             bodyTimeout: config.timeoutMs,
         });

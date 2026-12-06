@@ -1,3 +1,27 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { DEFAULT_WEB_BASE, validateWebBase } from "./guards.js";
+import { parseUploadRoots } from "./localpath.js";
+/** Parse an integer env var, failing fast on garbage instead of letting NaN reach ssh/undici. */
+function intEnv(name, def, min, max) {
+    const raw = process.env[name]?.trim();
+    if (!raw)
+        return def;
+    if (!/^\d+$/.test(raw))
+        throw new Error(`${name} must be an integer, got '${raw}'`);
+    const n = Number(raw);
+    if (n < min || n > max)
+        throw new Error(`${name} must be between ${min} and ${max}, got ${n}`);
+    return n;
+}
+// Host/user end up as the `user@host` argv element of ssh/rsync/scp. A leading '-' would be
+// read as an option and whitespace has no legitimate use, so fail fast at startup.
+function sshToken(name, value) {
+    if (value.startsWith("-") || /\s/.test(value)) {
+        throw new Error(`${name} must not start with '-' or contain whitespace: '${value}'`);
+    }
+    return value;
+}
 export function loadConfig() {
     const baseUrl = process.env.FASTPANEL_URL?.replace(/\/+$/, "");
     const readToken = process.env.FASTPANEL_TOKEN;
@@ -14,29 +38,43 @@ export function loadConfig() {
     const sshHost = process.env.FASTPANEL_SSH_HOST?.trim();
     const ssh = sshHost
         ? {
-            host: sshHost,
-            port: Number(process.env.FASTPANEL_SSH_PORT ?? 22),
-            user: process.env.FASTPANEL_SSH_USER?.trim() || "root",
+            host: sshToken("FASTPANEL_SSH_HOST", sshHost),
+            port: intEnv("FASTPANEL_SSH_PORT", 22, 1, 65535),
+            user: sshToken("FASTPANEL_SSH_USER", process.env.FASTPANEL_SSH_USER?.trim() || "root"),
             key: process.env.FASTPANEL_SSH_KEY?.trim() || null,
             extraOpts: (process.env.FASTPANEL_SSH_OPTS ?? "")
                 .split(",")
                 .map((s) => s.trim())
                 .filter(Boolean),
-            timeoutMs: Number(process.env.FASTPANEL_SSH_TIMEOUT_MS ?? 15_000),
+            timeoutMs: intEnv("FASTPANEL_SSH_TIMEOUT_MS", 15_000, 1_000, 600_000),
         }
         : null;
     const store = process.env.FASTPANEL_PASSWORD_STORE?.trim().toLowerCase();
     if (store && store !== "keychain") {
         throw new Error(`FASTPANEL_PASSWORD_STORE: unsupported value "${store}" (supported: "keychain", macOS only)`);
     }
+    const caFile = process.env.FASTPANEL_CA_FILE?.trim() || null;
+    let caPem = null;
+    if (caFile) {
+        try {
+            caPem = readFileSync(caFile, "utf8");
+        }
+        catch (err) {
+            throw new Error(`FASTPANEL_CA_FILE: cannot read ${caFile}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
     return {
         baseUrl,
         readToken,
         writeToken,
         insecureTls: process.env.FASTPANEL_INSECURE_TLS === "1",
-        timeoutMs: Number(process.env.FASTPANEL_TIMEOUT_MS ?? 30_000),
+        caPem,
+        caFile,
+        timeoutMs: intEnv("FASTPANEL_TIMEOUT_MS", 30_000, 1_000, 600_000),
         ssh,
         passwordStore: store ? "keychain" : null,
+        webBase: validateWebBase(process.env.FASTPANEL_WEB_BASE?.trim() || DEFAULT_WEB_BASE),
+        uploadRoots: parseUploadRoots(process.env.FASTPANEL_UPLOAD_ROOT, homedir()),
     };
 }
 //# sourceMappingURL=config.js.map
