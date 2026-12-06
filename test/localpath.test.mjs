@@ -60,7 +60,25 @@ test("prepareLocalUpload refuses credential locations directly", async () => {
   await assert.rejects(prepareLocalUpload(path.join(home, ".ssh", "id_ed25519"), opts()), /protected location/);
   await assert.rejects(prepareLocalUpload(path.join(home, ".ssh") + "/", opts()), /protected location/);
   await assert.rejects(prepareLocalUpload(path.join(home, ".claude.json"), opts()), /protected location/);
-  await assert.rejects(prepareLocalUpload("/etc/hostname", opts()), /protected location/);
+  // /etc/hosts exists on Linux and macOS; on macOS it resolves to /private/etc/hosts.
+  await assert.rejects(prepareLocalUpload("/etc/hosts", opts()), /protected location (\/private)?\/etc\b/);
+});
+
+test("prepareLocalUpload refuses shell history/rc files and other token stores", async () => {
+  for (const rel of [
+    ".zsh_history", ".bash_history", ".gitconfig", ".zshrc", ".bashrc", ".profile", ".zprofile", ".zshenv",
+    ".vault-token", path.join(".terraform.d", "credentials.tfrc.json"), path.join(".local", "share", "keyrings", "login.keyring"),
+  ]) {
+    const f = path.join(home, rel);
+    mkdirSync(path.dirname(f), { recursive: true });
+    writeFileSync(f, "secret");
+    await assert.rejects(prepareLocalUpload(f, opts()), /protected location/, rel);
+  }
+  // A project's own dotfiles are not affected (the list is home-relative only).
+  writeFileSync(path.join(proj, "build", ".profile"), "x");
+  await prepareLocalUpload(path.join(proj, "build", ".profile"), opts());
+  // ~/.local/share itself contains the keyring dir, so uploading it is refused too.
+  await assert.rejects(prepareLocalUpload(path.join(home, ".local", "share") + "/", opts()), /contains the protected location/);
 });
 
 test("prepareLocalUpload refuses symlinks that resolve into ~/.ssh", async () => {

@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
 import type { FastPanelClient } from "./client.js";
-import { FastPanelError } from "./client.js";
+import { FastPanelError, FastPanelWriteDisabledError } from "./client.js";
 import type { SshClient } from "./ssh.js";
 import { shq } from "./ssh.js";
 import type { PasswordStore } from "./vault.js";
@@ -12,11 +12,14 @@ import {
   buildDeployInstallScript,
   buildDirPrepScript,
   buildFilePutScript,
+  buildMarkerCleanupScript,
   buildOwnershipFixScript,
+  parsePrepOutput,
   PREFLIGHT_EXIT,
   redactEnv,
   validateDbName,
   validateOwner,
+  validateWebBase,
   validateWebRoot,
 } from "./guards.js";
 import { prepareLocalUpload } from "./localpath.js";
@@ -70,6 +73,16 @@ function writeGuard(
     );
   }
   return { kind: "proceed" };
+}
+
+/**
+ * SSH-backed write tools never touch the REST client, so the client's write-token check does
+ * not cover them. Call this right after writeGuard() returned "proceed" (dry_run previews,
+ * like REST previews, make no write and work without the token): without
+ * FASTPANEL_WRITE_TOKEN every write fails closed, whatever the transport.
+ */
+function requireWriteToken(client: Pick<FastPanelClient, "hasWriteToken">): void {
+  if (!client.hasWriteToken) throw new FastPanelWriteDisabledError();
 }
 
 function redactPasswords(obj: unknown): unknown {
@@ -747,7 +760,7 @@ export function registerTools(
 
   server.tool(
     "database_dump",
-    "Dump a database to a .sql file ON the FastPanel host via SSH (mysqldump). Writes a file you can then download (scp/sftp); returns the path and byte size. The file can only be written inside the staging dir (default /root/fastpanel-mcp-dumps, override with FASTPANEL_DUMP_DIR) — arbitrary output paths are rejected. Targets the host's LOCAL MySQL via root socket auth; remote servers and non-MySQL engines are rejected. WRITE (it creates a root-owned file) — set dry_run:true to preview, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST).",
+    "Dump a database to a .sql file ON the FastPanel host via SSH (mysqldump). Writes a file you can then download (scp/sftp); returns the path and byte size. The file can only be written inside the staging dir (default /root/fastpanel-mcp-dumps, override with FASTPANEL_DUMP_DIR) — arbitrary output paths are rejected. Targets the host's LOCAL MySQL via root socket auth; remote servers and non-MySQL engines are rejected. WRITE (it creates a root-owned file) — set dry_run:true to preview, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST). Execution (not dry_run) also requires FASTPANEL_WRITE_TOKEN, like every write tool, even though this tool only uses SSH.",
     {
       database_id: z.number().int().positive().describe("Database id from databases_list"),
       output_path: z
@@ -770,6 +783,7 @@ export function registerTools(
           path,
         });
         if (g.kind === "dry") return g.result;
+        requireWriteToken(client);
         // `mkdir -m 700 -p` only sets the mode when creating the dir; it never widens an
         // existing directory's permissions, so a pre-existing system dir can't be DoS'd.
         const remote =
@@ -793,7 +807,7 @@ export function registerTools(
 
   server.tool(
     "database_import",
-    "Load a .sql dump file (already present on the host) INTO a database via SSH (mysql). DESTRUCTIVE: the SQL runs as-is, so a dump containing DROP/CREATE will replace existing tables and data. The source file must live inside the staging dir (default /root/fastpanel-mcp-dumps, override with FASTPANEL_DUMP_DIR) — paths elsewhere are rejected, so scp the file there first (or produce it with database_dump). Targets the local MySQL via root socket auth. WRITE — set dry_run:true to preview the command, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST).",
+    "Load a .sql dump file (already present on the host) INTO a database via SSH (mysql). DESTRUCTIVE: the SQL runs as-is, so a dump containing DROP/CREATE will replace existing tables and data. The source file must live inside the staging dir (default /root/fastpanel-mcp-dumps, override with FASTPANEL_DUMP_DIR) — paths elsewhere are rejected, so scp the file there first (or produce it with database_dump). Targets the local MySQL via root socket auth. WRITE — set dry_run:true to preview the command, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST). Execution (not dry_run) also requires FASTPANEL_WRITE_TOKEN, like every write tool, even though this tool only uses SSH.",
     {
       database_id: z.number().int().positive().describe("Target database id from databases_list"),
       source_path: z.string().min(1).describe("Absolute path to the .sql file, inside the staging dir"),
@@ -811,6 +825,7 @@ export function registerTools(
           { database: name, source_path: src, warning: "Runs the SQL as-is; may DROP/replace existing data." },
         );
         if (g.kind === "dry") return g.result;
+        requireWriteToken(client);
         const remote = `test -f ${shq(src)} && mysql ${shq(name)} < ${shq(src)}`;
         logWrite("ssh mysql import", { database: name, source_path: src });
         const res = await ssh.exec(remote);
@@ -873,10 +888,10 @@ export function registerTools(
 
   server.tool(
     "site_files_upload",
-    "Upload a local file or directory from THIS machine into a site's web root, over SSH (rsync, scp fallback). Resolves the site's index_dir + owner via site_get, transfers with your own ssh key (bytes never pass through the model), then chowns to the site's system user AND normalises perms on the destination subtree to FastPanel's web defaults (dirs 755, files 644) so nginx/PHP-FPM can serve it (local file modes are not relied on). " +
+    "Upload a local file or directory from THIS machine into a site's web root, over SSH (rsync, scp fallback). Resolves the site's index_dir + owner via site_get, transfers with your own ssh key (bytes never pass through the model), then chowns to the site's system user AND normalises perms to FastPanel's web defaults (dirs 755, files 644) so nginx/PHP-FPM can serve it (local file modes are not relied on). Only what THIS transfer created or replaced is normalised (plus directories it created on the way and directories whose entries changed); pre-existing files it did not write keep their owner and mode. " +
       "rsync TRAILING-SLASH semantics: local_path 'build/' uploads the CONTENTS of build into the destination; 'build' (no slash) uploads the build dir itself, creating <dest>/build. dest_subpath is relative to the web root (omit to target the root). " +
       "delete:true mirrors the source (rsync --delete removes remote files absent locally) — needs rsync, gated behind confirm. " +
-      "LOCAL PATH POLICY: local_path is resolved to an absolute real path (symlinks followed) and must exist; it may not start with '-'; it is refused if it is, is inside, or contains a credential/config location (~/.ssh, ~/.gnupg, ~/.aws, ~/.azure, ~/.kube, ~/.docker, ~/.config, ~/.claude, ~/.claude.json, ~/.netrc, ~/.npmrc, ~/.pypirc, ~/.git-credentials, ~/.password-store, ~/Library, /etc, /root) — so uploading $HOME or / is refused; if the operator set FASTPANEL_UPLOAD_ROOT it must also be inside one of those dirs. Only upload build output or site files the user explicitly asked for — the destination is publicly served. WRITE — set dry_run:true to preview, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST).",
+      "LOCAL PATH POLICY: local_path is resolved to an absolute real path (symlinks followed) and must exist; it may not start with '-'; it is refused if it is, is inside, or contains a credential/config location (~/.ssh, ~/.gnupg, ~/.aws, ~/.azure, ~/.kube, ~/.docker, ~/.config, ~/.claude, ~/.claude.json, ~/.netrc, ~/.npmrc, ~/.pypirc, ~/.git-credentials, ~/.gitconfig, ~/.password-store, ~/.local/share/keyrings, ~/.terraform.d, ~/.vault-token, shell history and rc files (~/.bash_history, ~/.zsh_history, ~/.bashrc, ~/.zshrc, ~/.zshenv, ~/.zprofile, ~/.profile), ~/Library, /etc, /root) — so uploading $HOME or / is refused; if the operator set FASTPANEL_UPLOAD_ROOT it must also be inside one of those dirs. Only upload build output or site files the user explicitly asked for — the destination is publicly served. WRITE — set dry_run:true to preview, confirm:true to execute. Requires SSH configured (FASTPANEL_SSH_HOST). Execution (not dry_run) also requires FASTPANEL_WRITE_TOKEN, like every write tool, even though this tool only uses SSH.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list"),
       local_path: z
@@ -915,32 +930,33 @@ export function registerTools(
           },
         );
         if (g.kind === "dry") return g.result;
+        requireWriteToken(client);
         logWrite("ssh rsync upload", { local_path: local.arg, dest, owner: user, delete: del });
-        // Preflight (symlink confinement, see guards.ts) + mkdir with umask 022 so any NEWLY
-        // created dir is 755 (traversable by nginx/www-data) — root's default 077 would make it
-        // 700 and unservable. Existing dirs are left untouched.
+        // Preflight (symlink confinement, see guards.ts) + a root-only change marker + mkdir
+        // with umask 022 so any NEWLY created dir is 755 (traversable by nginx/www-data) —
+        // root's default 077 would make it 700 and unservable. Existing dirs are left untouched.
         const pf = { base: config.webBase, root, dest };
         const mk = await ssh.exec(buildDirPrepScript(pf));
         if (mk.code !== 0) throw preflightError(`preparing destination ${dest}`, mk);
+        const { marker, newDirs } = parsePrepOutput(mk.stdout, root, dest);
         const res = await ssh.upload(local.arg, dest, { delete: del });
         if (res.code !== 0) {
+          await ssh.exec(buildMarkerCleanupScript(marker)).catch(() => undefined);
           throw new Error(
             `transfer failed (exit ${res.code})${res.stderr ? ": " + res.stderr.trim() : ""}`,
           );
         }
         // Normalise ownership + web perms on the server (not via rsync --chmod: the local
-        // rsync version can't be trusted — old macOS rsync ignores it). dirs→755, files→644
-        // is FastPanel's own default and what nginx/PHP-FPM need to traverse/read. chown
-        // covers the topmost dir we created (so root-owned intermediates don't linger);
-        // perms are normalised only on the uploaded subtree.
-        const sub = (dest_subpath ?? "").replace(/^\/+/, "").replace(/\/+$/, "");
-        const chownTarget = sub ? `${root}/${sub.split("/")[0]}` : dest;
-        // Re-checked on the host first; chown -h -P / find -P never follow symlinks.
-        const fix = await ssh.exec(buildOwnershipFixScript({ ...pf, owner: user, chownTarget }));
+        // rsync version can't be trusted — old macOS rsync ignores it), but ONLY for what this
+        // transfer created or replaced (ctime newer than the marker) plus the dirs mkdir made:
+        // dirs→755, files→644, chown to the site user. Pre-existing files the transfer did not
+        // write keep their owner and mode (a tenant's 600 secret.env stays 600).
+        // Re-checked on the host first; chown -h / find -P never follow symlinks.
+        const fix = await ssh.exec(buildOwnershipFixScript({ ...pf, owner: user, marker, newDirs }));
         if (fix.code !== 0) {
           if (fix.code === PREFLIGHT_EXIT) throw preflightError("chown/chmod after transfer", fix);
           throw new Error(
-            `transfer ok but chown/chmod failed (exit ${fix.code}) — files may be root-owned or unservable. Fix: chown -R -h ${user}:${user} ${dest}`,
+            `transfer ok but chown/chmod failed (exit ${fix.code}) — the uploaded files may be root-owned or unservable; check ownership under ${dest}.`,
           );
         }
         return asJsonText({
@@ -957,8 +973,8 @@ export function registerTools(
 
   server.tool(
     "site_files_deploy",
-    "Deploy site files onto the host by fetching them ON the server (no local copy needed) — git clone or a downloaded tarball — into the site's web root, then chowning to the site's system user. Resolves index_dir + owner via site_get. The fetch runs as root on the panel host; only https:// sources are accepted. " +
-      "source_type 'git': shallow-clones source (optionally at `ref`) and copies the tree (excluding .git) into the destination. source_type 'tarball': curls the archive and extracts it; a single wrapping top-level directory (e.g. GitHub's repo-main/) is descended into automatically. Existing files are overwritten; nothing is deleted. dest_subpath is relative to the web root. WRITE — dry_run:true to preview, confirm:true to execute. Requires SSH (FASTPANEL_SSH_HOST).",
+    "Deploy site files onto the host by fetching them ON the server (no local copy needed) — git clone or a downloaded tarball — into the site's web root, then chowning what it wrote (and any directories it created, incl. intermediate ones of a nested dest_subpath) to the site's system user — pre-existing files it did not write keep their owner and mode. Resolves index_dir + owner via site_get. The fetch runs as root on the panel host; only https:// sources are accepted. " +
+      "source_type 'git': shallow-clones source (optionally at `ref`) and copies the tree (excluding .git) into the destination. source_type 'tarball': curls the archive and extracts it; a single wrapping top-level directory (e.g. GitHub's repo-main/) is descended into automatically. Existing files are overwritten; nothing is deleted. dest_subpath is relative to the web root. WRITE — dry_run:true to preview, confirm:true to execute. Requires SSH (FASTPANEL_SSH_HOST). Execution (not dry_run) also requires FASTPANEL_WRITE_TOKEN, like every write tool, even though this tool only uses SSH.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list"),
       source: z
@@ -991,7 +1007,15 @@ export function registerTools(
         // the destination's real path must stay inside the web root, tar extracts without
         // honouring archive owners/modes, and chown never follows symlinks.
         const install = (srcDirExpr: string, tarCreateExtra?: string) =>
-          buildDeployInstallScript({ base: config.webBase, root, dest, owner: user, srcDirExpr, tarCreateExtra });
+          buildDeployInstallScript({
+            base: config.webBase,
+            root,
+            dest,
+            owner: user,
+            srcDirExpr,
+            tarCreateExtra,
+            markerDirExpr: '"$tmp"', // removed with the temp dir by the EXIT trap
+          });
         const remote =
           source_type === "git"
             ? [
@@ -1020,6 +1044,7 @@ export function registerTools(
           { source, source_type, ref: ref ?? null, dest, owner: user, remote_script: remote },
         );
         if (g.kind === "dry") return g.result;
+        requireWriteToken(client);
         logWrite("ssh deploy", { source, source_type, ref: ref ?? null, dest, owner: user });
         const res = await ssh.exec(remote);
         if (res.code !== 0) throw preflightError("deploy", res);
@@ -1032,7 +1057,7 @@ export function registerTools(
 
   server.tool(
     "site_file_put",
-    "Write a single small file into a site's web root from inline content, over SSH, then chown it to the site's system user. For quick one-off files (index.html placeholder, .htaccess, robots.txt) — the content travels through the model, so keep it small; use site_files_upload/site_files_deploy for real payloads. rel_path is the file path relative to the web root; parent directories are created as needed. Refuses to write if the target or any directory on the way resolves (via symlinks) outside the web root, or if the target is a symlink / not a regular file; the file is written to a temp file and renamed into place. WRITE — dry_run:true to preview, confirm:true to execute. Requires SSH (FASTPANEL_SSH_HOST).",
+    "Write a single small file into a site's web root from inline content, over SSH, then chown it to the site's system user. For quick one-off files (index.html placeholder, .htaccess, robots.txt) — the content travels through the model, so keep it small; use site_files_upload/site_files_deploy for real payloads. rel_path is the file path relative to the web root; parent directories are created as needed. Refuses to write if the target or any directory on the way resolves (via symlinks) outside the web root, or if the target is a symlink / not a regular file; the file is written to a temp file and renamed into place. WRITE — dry_run:true to preview, confirm:true to execute. Requires SSH (FASTPANEL_SSH_HOST). Execution (not dry_run) also requires FASTPANEL_WRITE_TOKEN, like every write tool, even though this tool only uses SSH.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list"),
       rel_path: z
@@ -1065,9 +1090,6 @@ export function registerTools(
         }
         const parent = fullPath.slice(0, fullPath.lastIndexOf("/"));
         const name = fullPath.slice(fullPath.lastIndexOf("/") + 1);
-        const slash = rel.indexOf("/");
-        // chown the topmost newly-created dir too (the file itself is chowned before rename).
-        const chownTarget = slash >= 0 ? `${root}/${rel.slice(0, slash)}` : null;
         const buf = Buffer.from(content, encoding);
 
         const g = writeGuard(
@@ -1076,6 +1098,7 @@ export function registerTools(
           { path: fullPath, bytes: buf.length, encoding, owner: user },
         );
         if (g.kind === "dry") return g.result;
+        requireWriteToken(client);
         logWrite("ssh file put", { path: fullPath, bytes: buf.length, owner: user });
         // One remote script (guards.ts buildFilePutScript): symlink preflight, mkdir (umask 022
         // → 755 dirs), re-check, write stdin to an O_EXCL temp file born 0644, chown -h it, then
@@ -1087,7 +1110,6 @@ export function registerTools(
           owner: user,
           name,
           tmpName: `.fastpanel-mcp-${randomBytes(6).toString("hex")}.tmp`,
-          chownTarget,
         });
         const res = await ssh.execWithInput(script, buf);
         if (res.code !== 0) throw preflightError(`writing ${fullPath}`, res);
@@ -1206,9 +1228,26 @@ export function registerTools(
     },
   );
 
+  // Sending manual_changes:false to PUT /api/sites/{id} on a site in manual mode makes the panel
+  // regenerate the vhost and throw away hand-written config. Keep the site's current value
+  // unless the caller explicitly chose one; fail closed if the panel doesn't report it.
+  const resolveManualChanges = async (site_id: number, explicit: boolean | undefined): Promise<boolean> => {
+    if (explicit !== undefined) return explicit;
+    const resp = await client.get<{ data?: { manual_changes?: unknown } }>(`/api/sites/${site_id}`);
+    const cur = resp.data?.manual_changes;
+    if (typeof cur !== "boolean") {
+      throw new Error(
+        `Site ${site_id}: the panel did not report manual_changes, so the current mode cannot be preserved. ` +
+          "Pass manual_changes explicitly (false discards hand-written nginx config on a manual-mode site).",
+      );
+    }
+    return cur;
+  };
+
   server.tool(
     "site_ssl_update",
-    "Attach, replace, or detach an SSL certificate on an existing site, and toggle HTTPS flags. Maps to PUT /api/sites/{site_id}. Use for wildcard flow: create site in *.icstudio.space, then attach an existing wildcard cert. Pass certificate_id=null to detach. WRITE — confirm:true required.",
+    "Attach, replace, or detach an SSL certificate on an existing site, and toggle HTTPS flags. Maps to PUT /api/sites/{site_id}. Use for wildcard flow: create site in *.icstudio.space, then attach an existing wildcard cert. Pass certificate_id=null to detach. " +
+      "manual_changes: omitted = the site's CURRENT value is read via site_get and sent back unchanged. ⚠️ Passing manual_changes:false on a site in manual mode makes the panel regenerate the vhost and DISCARDS hand-written nginx config. WRITE — confirm:true required.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list"),
       certificate_id: z
@@ -1223,16 +1262,19 @@ export function registerTools(
       http3: z.boolean().optional().describe("Enable HTTP/3 / QUIC"),
       manual_changes: z
         .boolean()
-        .default(false)
-        .describe("Preserve manual nginx edits. Usually false when panel manages config."),
+        .optional()
+        .describe(
+          "Site manual mode. Omit to keep the site's current value (recommended). false on a manual-mode site discards hand-written nginx config.",
+        ),
       confirm: z.boolean().default(false),
       dry_run: z.boolean().default(false),
     },
     ANN_MODIFY,
     async ({ site_id, confirm, dry_run, ...fields }) => {
       try {
+        const manual = await resolveManualChanges(site_id, fields.manual_changes);
         // Only include fields that were actually passed (support partial update).
-        const payload: Record<string, unknown> = { manual_changes: fields.manual_changes };
+        const payload: Record<string, unknown> = { manual_changes: manual };
         payload.certificate = fields.certificate_id;
         if (fields.https_redirect !== undefined) payload.https_redirect = fields.https_redirect;
         if (fields.hsts !== undefined) payload.hsts = fields.hsts;
@@ -1253,8 +1295,9 @@ export function registerTools(
   server.tool(
     "site_update",
     "Change a site's document root (index_dir) and/or directory index, via PUT /api/sites/{site_id}. This is the ONLY way to repoint a site's docroot — nginx renders `root` from site.index_dir, NOT from the backend, so site_backend_update can't do it. Common need: frameworks that serve from a subfolder (Laravel/Symfony → <docroot>/public). Pass framework:'laravel' to auto-append '/public' to the current docroot without computing the path yourself. " +
-      "This tool does a read-modify-write: it fetches the current site via site_get and resends the writable fields (docroot, index page, current certificate id, https/http2/http3/hsts flags) so the partial PUT doesn't blank out SSL or flags. " +
-      "⚠️ UNVERIFIED ENDPOINT: the index_dir write path was not confirmable from the API spec (FastPanel has no OpenAPI). Run with dry_run:true, then a real call on a throwaway site, and check site_get afterwards. If index_dir does NOT change, capture the DevTools request the panel UI fires when you edit the docroot and report it so this can be corrected. WRITE — confirm:true required.",
+      "This tool does a read-modify-write: it fetches the current site via site_get and resends the writable fields (docroot, index page, current certificate id, https/http2/http3/hsts flags, and the CURRENT manual_changes) so the partial PUT doesn't blank out SSL, flags or manual mode. ⚠️ Passing manual_changes:false on a site in manual mode makes the panel regenerate the vhost and DISCARDS hand-written nginx config — omit it to keep the current mode. " +
+      "The new index_dir must be inside the site owner's home (<FASTPANEL_WEB_BASE>/<owner.username>/…); another tenant's directory is refused. " +
+      "⚠️ KNOWN NOT TO WORK FOR index_dir: on a live panel this PUT returns 200 but index_dir does NOT change (the real write path is a different, not yet known request). Always check site_get afterwards; to actually move the docroot use the panel UI. index_page and the other fields are sent as usual. WRITE — confirm:true required.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list"),
       index_dir: z
@@ -1269,11 +1312,17 @@ export function registerTools(
         .string()
         .optional()
         .describe("Directory index, e.g. 'index.php index.html'. Omit to keep current."),
+      manual_changes: z
+        .boolean()
+        .optional()
+        .describe(
+          "Site manual mode. Omit to keep the site's current value (recommended). false on a manual-mode site discards hand-written nginx config.",
+        ),
       confirm: z.boolean().default(false),
       dry_run: z.boolean().default(false),
     },
     ANN_MODIFY,
-    async ({ site_id, index_dir, framework, index_page, confirm, dry_run }) => {
+    async ({ site_id, index_dir, framework, index_page, manual_changes, confirm, dry_run }) => {
       try {
         const resp = await client.get<{
           data?: {
@@ -1283,10 +1332,22 @@ export function registerTools(
             http2?: boolean;
             http3?: boolean;
             hsts?: boolean;
+            manual_changes?: unknown;
             certificate?: { id?: number } | null;
+            owner?: { username?: string };
           };
         }>(`/api/sites/${site_id}`);
         const site = resp.data ?? {};
+        let manual = manual_changes;
+        if (manual === undefined) {
+          if (typeof site.manual_changes !== "boolean") {
+            throw new Error(
+              `Site ${site_id}: the panel did not report manual_changes, so the current mode cannot be preserved. ` +
+                "Pass manual_changes explicitly (false discards hand-written nginx config on a manual-mode site).",
+            );
+          }
+          manual = site.manual_changes;
+        }
 
         let newDir = index_dir;
         if (!newDir && framework) {
@@ -1299,6 +1360,14 @@ export function registerTools(
         // The docroot is the confinement root every file tool writes into as root, so it may
         // only point at a clean path below FASTPANEL_WEB_BASE (never /etc, /root/.ssh, …).
         newDir = validateWebRoot(newDir, config.webBase);
+        // …and only inside the site owner's own home, never another tenant's directory.
+        const owner = validateOwner(String(site.owner?.username ?? ""));
+        const ownerHome = `${validateWebBase(config.webBase)}/${owner}`;
+        if (!newDir.startsWith(ownerHome + "/")) {
+          throw new Error(
+            `index_dir '${newDir}' is not inside the site owner's home ${ownerHome}/ — refusing to point the site at another user's directory.`,
+          );
+        }
 
         const payload: Record<string, unknown> = {
           index_dir: newDir,
@@ -1308,14 +1377,18 @@ export function registerTools(
           http2: site.http2 ?? false,
           http3: site.http3 ?? false,
           hsts: site.hsts ?? false,
-          manual_changes: false,
+          manual_changes: manual,
         };
         const g = writeGuard({ confirm, dry_run }, `PUT /api/sites/${site_id}`, {
           previous_index_dir: site.index_dir,
           ...payload,
         });
         if (g.kind === "dry") return g.result;
-        logWrite(`PUT /api/sites/${site_id}`, { index_dir: newDir, index_page: payload.index_page });
+        logWrite(`PUT /api/sites/${site_id}`, {
+          index_dir: newDir,
+          index_page: payload.index_page,
+          manual_changes: manual,
+        });
         const data = await client.put(`/api/sites/${site_id}`, payload);
         return asJsonText({ previous_index_dir: site.index_dir, new_index_dir: newDir, result: data });
       } catch (err) {

@@ -16,6 +16,12 @@ export class FastPanelWriteDisabledError extends Error {
         this.name = "FastPanelWriteDisabledError";
     }
 }
+// Transport errors that mean "the connection died under us" rather than "the panel answered".
+const RETRYABLE_SOCKET_CODES = new Set(["UND_ERR_SOCKET", "UND_ERR_CLOSED", "ECONNRESET", "EPIPE"]);
+function isSocketError(err) {
+    const e = err;
+    return RETRYABLE_SOCKET_CODES.has(e?.code ?? "") || RETRYABLE_SOCKET_CODES.has(e?.cause?.code ?? "");
+}
 export class FastPanelClient {
     config;
     dispatcher;
@@ -30,6 +36,12 @@ export class FastPanelClient {
             },
             headersTimeout: config.timeoutMs,
             bodyTimeout: config.timeoutMs,
+            // No connection reuse: one fresh connection per request (undici sends
+            // `connection: close`). The panel closes idle/served keep-alive connections, and a
+            // request written onto such a socket fails with "other side closed" — for a write that
+            // leaves the caller unsure whether it was applied. The panel API is low-volume, so the
+            // extra handshake per call is cheap compared to an ambiguous write.
+            pipelining: 0,
         });
     }
     get hasWriteToken() {
@@ -71,7 +83,18 @@ export class FastPanelClient {
             headers["Content-Type"] = "application/json";
             body = JSON.stringify(opts.body);
         }
-        const res = await request(url, { method, dispatcher: this.dispatcher, headers, body });
+        // Writes are never retried automatically (not idempotent: a retry could apply twice).
+        // A GET may be retried once if the connection died before a response arrived.
+        const send = () => request(url, { method, dispatcher: this.dispatcher, headers, body, reset: true });
+        let res;
+        try {
+            res = await send();
+        }
+        catch (err) {
+            if (method !== "GET" || !isSocketError(err))
+                throw err;
+            res = await send();
+        }
         const text = await res.body.text();
         let parsed;
         try {

@@ -88,10 +88,13 @@ function preflightPrelude(o) {
     if (o.dest !== o.root && !o.dest.startsWith(o.root + "/"))
         throw new Error("internal: dest not under root");
     return [
-        // fp_tmp is only set by site_file_put; a refusal after it exists removes it (rm -f on a
-        // swapped-in symlink removes the link, never its target).
+        // fp_tmp is only set by site_file_put, fp_mark by the transfer tools (the change marker);
+        // a refusal after they exist removes them (rm -f on a swapped-in symlink removes the
+        // link, never its target).
         "fp_tmp=",
-        `fp_fail() { if [ -n "$fp_tmp" ]; then rm -f -- "$fp_tmp"; fi; echo "fastpanel-mcp preflight: $*" >&2; exit ${PREFLIGHT_EXIT}; }`,
+        "fp_mark=",
+        "fp_new=",
+        `fp_fail() { if [ -n "$fp_tmp" ]; then rm -f -- "$fp_tmp"; fi; if [ -n "$fp_mark" ]; then rm -f -- "$fp_mark"; fi; echo "fastpanel-mcp preflight: $*" >&2; exit ${PREFLIGHT_EXIT}; }`,
         `fp_base=${shq(o.base)}`,
         `fp_root=${shq(o.root)}`,
         `fp_dest=${shq(o.dest)}`,
@@ -107,52 +110,161 @@ function preflightPrelude(o) {
         "}",
     ].join("\n");
 }
-/** site_files_upload step 1: check, create the destination dir, re-check. */
+// ─────────────────────────────────────────────────────────────────────────────
+// Ownership/permission normalisation only for what a transfer created or replaced.
+// Earlier versions ran `chown -R` + `find … chmod 755/644` over the whole destination, which
+// rewrote a tenant's pre-existing files (a 600 secret.env became 644, a 750 run.sh 644).
+// Now:
+//   - directories that mkdir creates are recorded BEFORE mkdir (fp_new, relative to the web
+//     root) and get `chown -h` afterwards — this also covers intermediate dirs of a nested
+//     dest_subpath (`a` for `a/b`), which a `find` below the destination never sees;
+//   - inside the destination only entries whose ctime is newer than a root-only marker file
+//     created before the transfer are touched (`find -P <dest> -cnewer <marker>`). rsync/scp/
+//     tar change the ctime of everything they create, replace or re-mode (rsync -t keeps mtime,
+//     not ctime); untouched pre-existing entries keep their owner and mode. A directory that
+//     merely gained or lost an entry (incl. rsync --delete) also has a new ctime and is
+//     normalised too — accepted.
+// The marker lives outside the web root (root's TMPDIR, default /tmp, or the deploy's own
+// temp dir) and its mtime is set 1-2 s into the past: kernel timestamps are coarse (one
+// jiffy), so an entry created right after the marker could otherwise carry the SAME time and
+// `-cnewer` (strictly newer) would miss it. Side effect: a tenant file changed in that
+// second before the transfer, or concurrently with it, is normalised as well.
+// ─────────────────────────────────────────────────────────────────────────────
+const SAFE_REL = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+/** Relative prefixes of `dest` below `root`: root/a/b → ["a", "a/b"]; dest === root → []. */
+export function newDirCandidates(root, dest) {
+    if (dest === root)
+        return [];
+    if (!dest.startsWith(root + "/"))
+        throw new Error("internal: dest not under root");
+    const rel = dest.slice(root.length + 1);
+    if (!SAFE_REL.test(rel))
+        throw new Error(`internal: unsafe destination subpath '${rel}'`);
+    const segs = rel.split("/");
+    if (segs.some((s) => s === "." || s === ".."))
+        throw new Error("internal: '.'/'..' in destination subpath");
+    return segs.map((_, i) => segs.slice(0, i + 1).join("/"));
+}
+/** Shell: append every candidate dir that does not exist yet to $fp_new (run after fp_check, before mkdir). */
+function recordNewDirs(candidates) {
+    return candidates.map((c) => `if [ ! -e "$fp_rroot"/${shq(c)} ] && [ ! -L "$fp_rroot"/${shq(c)} ]; then fp_new="$fp_new "${shq(c)}; fi`);
+}
+/** Shell: chown -h every dir recorded in $fp_new (words are SAFE_REL paths: no spaces/globs). */
+function chownNewDirs(own) {
+    return `for fp_d in $fp_new; do chown -h -- ${own} "$fp_rroot/$fp_d" || fp_fail "chown of new dir $fp_d failed"; done`;
+}
+/** Shell: create the change marker (in `dirExpr`, default root's TMPDIR) and backdate it. */
+function createMarker(dirExpr) {
+    const dir = dirExpr ?? '"${TMPDIR:-/tmp}"';
+    return [
+        `fp_mark=$(mktemp ${dir}/fastpanel-mcp-mark.XXXXXXXXXX) || { fp_mark=; fp_fail "could not create the change marker"; }`,
+        'touch -d "@$(( $(date +%s) - 1 ))" -- "$fp_mark" || fp_fail "could not set the change marker time"',
+    ];
+}
+/** Shell: `find -P "$fp_rdest" -cnewer "$fp_mark" …` — only entries this run created/changed. */
+function findChanged(rest) {
+    return `find -P "$fp_rdest" -cnewer "$fp_mark" ${rest}`;
+}
+/** Accepted marker path: absolute, safe characters, our own mktemp name. */
+const MARKER_RE = /^\/[A-Za-z0-9._/-]*\/fastpanel-mcp-mark\.[A-Za-z0-9]+$/;
+/**
+ * site_files_upload step 1: check, create the change marker, record which dirs mkdir is about
+ * to create, create the destination dir, re-check. Prints `FP_MARK=<path>` and
+ * `FP_NEW=<rel> <rel>…` for parsePrepOutput(); they are handed to buildOwnershipFixScript.
+ */
 export function buildDirPrepScript(o) {
     return [
         preflightPrelude(o),
         "fp_check",
+        ...createMarker(),
+        ...recordNewDirs(newDirCandidates(o.root, o.dest)),
         // umask 022 so newly created dirs are 755 (nginx-traversable), not root's 700.
         '(umask 022; mkdir -p -- "$fp_dest") || fp_fail "could not create $fp_dest"',
         "fp_check",
+        'echo "FP_MARK=$fp_mark"',
+        'echo "FP_NEW=$fp_new"',
     ].join("\n");
 }
 /**
- * site_files_upload step 3 (after rsync): re-check, then chown/chmod without following
- * symlinks: `chown -R -h -P` never dereferences a symlink operand or entry; `find -P` does
- * not follow links, and `-type d/f` skips them, so chmod only touches real dirs/files.
+ * Parse and validate buildDirPrepScript's stdout. The values go back into a root-run script,
+ * so the marker must look like our mktemp name and every new dir must be one of the
+ * candidates computed locally for this destination.
+ */
+export function parsePrepOutput(stdout, root, dest) {
+    const lines = String(stdout ?? "").split("\n");
+    const mark = lines.find((l) => l.startsWith("FP_MARK="))?.slice("FP_MARK=".length).trim() ?? "";
+    const newLine = lines.find((l) => l.startsWith("FP_NEW="));
+    if (!MARKER_RE.test(mark) || newLine === undefined) {
+        throw new Error("destination prep did not report its change marker — refusing to continue");
+    }
+    const marker = assertSafeAbsPath(mark, "change marker");
+    const allowed = new Set(newDirCandidates(root, dest));
+    const newDirs = newLine.slice("FP_NEW=".length).trim().split(/\s+/).filter(Boolean);
+    for (const d of newDirs) {
+        if (!allowed.has(d))
+            throw new Error(`destination prep reported an unexpected new directory '${d}'`);
+    }
+    return { marker, newDirs };
+}
+/**
+ * site_files_upload step 3 (after rsync/scp): re-check, then normalise ONLY what the transfer
+ * created or replaced (ctime newer than the marker): chown -h to the site user, dirs 755,
+ * regular files 644; chown -h the dirs mkdir created above/at the destination; remove the
+ * marker. Never follows symlinks: `find -P` does not, `chown -h` changes the link itself,
+ * and `-type d/f` keeps chmod off links. Pre-existing untouched entries keep owner and mode.
  */
 export function buildOwnershipFixScript(o) {
-    if (o.chownTarget !== o.root && !o.chownTarget.startsWith(o.root + "/")) {
-        throw new Error("internal: chown target not under root");
-    }
+    if (!MARKER_RE.test(o.marker))
+        throw new Error("internal: bad marker path");
+    const allowed = new Set(newDirCandidates(o.root, o.dest));
+    if (o.newDirs.some((d) => !allowed.has(d)))
+        throw new Error("internal: new dir not on the destination path");
     const own = shq(`${o.owner}:${o.owner}`);
     return [
         preflightPrelude(o),
+        `fp_mark=${shq(o.marker)}`,
+        `fp_new=${shq(o.newDirs.join(" "))}`,
         "fp_check",
-        `chown -R -h -P -- ${own} ${shq(o.chownTarget)} && ` +
-            'find -P "$fp_rdest" -type d -exec chmod 755 {} + && ' +
-            'find -P "$fp_rdest" -type f -exec chmod 644 {} +',
+        'if [ -L "$fp_mark" ] || [ ! -f "$fp_mark" ]; then fp_mark=; fp_fail "change marker is missing"; fi',
+        findChanged(`-exec chown -h -- ${own} {} +`) + ' || fp_fail "chown failed"',
+        findChanged("-type d -exec chmod 755 {} +") + ' || fp_fail "chmod of directories failed"',
+        findChanged("-type f -exec chmod 644 {} +") + ' || fp_fail "chmod of files failed"',
+        chownNewDirs(own),
+        'rm -f -- "$fp_mark"',
     ].join("\n");
+}
+/** Remove a change marker left behind when the transfer itself failed (best effort). */
+export function buildMarkerCleanupScript(marker) {
+    if (!MARKER_RE.test(marker))
+        throw new Error("internal: bad marker path");
+    return `rm -f -- ${shq(marker)}`;
 }
 /**
  * site_files_deploy: the part of the script that runs after the source tree has been staged
- * in `$1`-style shell variable `srcVar` (e.g. "$tmp/repo"). Copies the tree into the checked
+ * in shell expression `srcDirExpr` (e.g. "$tmp/repo"). Copies the tree into the checked
  * real destination with tar: no `--overwrite` (which would open+truncate through symlinks),
  * no `-h`, `--no-same-owner`/`--no-same-permissions` so archive uids/setuid modes are not
  * honoured when extracting as root. GNU tar replaces an existing symlink with a real
- * directory when the archive has a directory at that name.
+ * directory when the archive has a directory at that name. Afterwards only what tar wrote
+ * (ctime newer than the marker) and the dirs mkdir created are chowned (-h); modes come from
+ * the archive under umask 022 and are not rewritten, pre-existing files are left alone.
+ * `markerDirExpr` is a root-only dir that the caller cleans up (the deploy's own temp dir).
  */
 export function buildDeployInstallScript(o) {
     const own = shq(`${o.owner}:${o.owner}`);
     return [
         preflightPrelude(o),
         "fp_check",
+        ...createMarker(o.markerDirExpr),
+        ...recordNewDirs(newDirCandidates(o.root, o.dest)),
         '(umask 022; mkdir -p -- "$fp_dest") || fp_fail "could not create $fp_dest"',
         "fp_check",
         `( cd -- ${o.srcDirExpr} && tar -cf - ${o.tarCreateExtra ? o.tarCreateExtra + " " : ""}. ) | ` +
             `( cd -- "$fp_rdest" && tar --no-same-owner --no-same-permissions -xf - )`,
-        `chown -R -h -P -- ${own} "$fp_rdest"`,
+        "fp_check",
+        findChanged(`-exec chown -h -- ${own} {} +`) + ' || fp_fail "chown failed"',
+        chownNewDirs(own),
+        'rm -f -- "$fp_mark"',
     ].join("\n");
 }
 /**
@@ -168,8 +280,6 @@ export function buildFilePutScript(o) {
         throw new Error("internal: bad file name");
     if (!/^[A-Za-z0-9._-]+$/.test(o.tmpName))
         throw new Error("internal: bad temp name");
-    if (o.chownTarget && !o.chownTarget.startsWith(o.root + "/"))
-        throw new Error("internal: chown target not under root");
     const own = shq(`${o.owner}:${o.owner}`);
     return [
         preflightPrelude(o),
@@ -182,6 +292,7 @@ export function buildFilePutScript(o) {
         '  if [ -e "$fp_file" ] && [ ! -f "$fp_file" ]; then fp_fail "$fp_file exists and is not a regular file"; fi',
         "}",
         "fp_check_file",
+        ...recordNewDirs(newDirCandidates(o.root, o.dest)),
         '(umask 022; mkdir -p -- "$fp_dest") || fp_fail "could not create $fp_dest"',
         "fp_check_file",
         'fp_tmp="$fp_rdest/$fp_tmpname"',
@@ -192,7 +303,8 @@ export function buildFilePutScript(o) {
         "fp_check_file",
         'mv -f -T -- "$fp_tmp" "$fp_file" || fp_fail "rename into place failed"',
         "fp_tmp=",
-        ...(o.chownTarget ? [`chown -R -h -P -- ${own} ${shq(o.chownTarget)}`] : []),
+        // Only the dirs this call created get chowned — never a pre-existing subtree.
+        chownNewDirs(own),
     ].join("\n");
 }
 //# sourceMappingURL=guards.js.map

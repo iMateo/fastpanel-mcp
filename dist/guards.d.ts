@@ -28,29 +28,53 @@ export interface PreflightOpts {
 }
 /** Exit code used by every preflight refusal, so callers can tell it from other failures. */
 export declare const PREFLIGHT_EXIT = 97;
-/** site_files_upload step 1: check, create the destination dir, re-check. */
+/** Relative prefixes of `dest` below `root`: root/a/b → ["a", "a/b"]; dest === root → []. */
+export declare function newDirCandidates(root: string, dest: string): string[];
+/**
+ * site_files_upload step 1: check, create the change marker, record which dirs mkdir is about
+ * to create, create the destination dir, re-check. Prints `FP_MARK=<path>` and
+ * `FP_NEW=<rel> <rel>…` for parsePrepOutput(); they are handed to buildOwnershipFixScript.
+ */
 export declare function buildDirPrepScript(o: PreflightOpts): string;
 /**
- * site_files_upload step 3 (after rsync): re-check, then chown/chmod without following
- * symlinks: `chown -R -h -P` never dereferences a symlink operand or entry; `find -P` does
- * not follow links, and `-type d/f` skips them, so chmod only touches real dirs/files.
+ * Parse and validate buildDirPrepScript's stdout. The values go back into a root-run script,
+ * so the marker must look like our mktemp name and every new dir must be one of the
+ * candidates computed locally for this destination.
+ */
+export declare function parsePrepOutput(stdout: string, root: string, dest: string): {
+    marker: string;
+    newDirs: string[];
+};
+/**
+ * site_files_upload step 3 (after rsync/scp): re-check, then normalise ONLY what the transfer
+ * created or replaced (ctime newer than the marker): chown -h to the site user, dirs 755,
+ * regular files 644; chown -h the dirs mkdir created above/at the destination; remove the
+ * marker. Never follows symlinks: `find -P` does not, `chown -h` changes the link itself,
+ * and `-type d/f` keeps chmod off links. Pre-existing untouched entries keep owner and mode.
  */
 export declare function buildOwnershipFixScript(o: PreflightOpts & {
     owner: string;
-    chownTarget: string;
+    marker: string;
+    newDirs: string[];
 }): string;
+/** Remove a change marker left behind when the transfer itself failed (best effort). */
+export declare function buildMarkerCleanupScript(marker: string): string;
 /**
  * site_files_deploy: the part of the script that runs after the source tree has been staged
- * in `$1`-style shell variable `srcVar` (e.g. "$tmp/repo"). Copies the tree into the checked
+ * in shell expression `srcDirExpr` (e.g. "$tmp/repo"). Copies the tree into the checked
  * real destination with tar: no `--overwrite` (which would open+truncate through symlinks),
  * no `-h`, `--no-same-owner`/`--no-same-permissions` so archive uids/setuid modes are not
  * honoured when extracting as root. GNU tar replaces an existing symlink with a real
- * directory when the archive has a directory at that name.
+ * directory when the archive has a directory at that name. Afterwards only what tar wrote
+ * (ctime newer than the marker) and the dirs mkdir created are chowned (-h); modes come from
+ * the archive under umask 022 and are not rewritten, pre-existing files are left alone.
+ * `markerDirExpr` is a root-only dir that the caller cleans up (the deploy's own temp dir).
  */
 export declare function buildDeployInstallScript(o: PreflightOpts & {
     owner: string;
     srcDirExpr: string;
     tarCreateExtra?: string;
+    markerDirExpr?: string;
 }): string;
 /**
  * site_file_put: write stdin to <dest>/<name> as root without ever following a symlink at
@@ -64,5 +88,4 @@ export declare function buildFilePutScript(o: PreflightOpts & {
     owner: string;
     name: string;
     tmpName: string;
-    chownTarget: string | null;
 }): string;

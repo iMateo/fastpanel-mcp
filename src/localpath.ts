@@ -28,8 +28,20 @@ export const DENY_HOME_REL = [
   ".npmrc",
   ".pypirc",
   ".git-credentials",
+  ".gitconfig", // may carry credential helpers / tokens in url rewrites
   ".password-store",
-  "Library", // macOS: Keychains, browser profiles, app containers
+  ".local/share/keyrings", // GNOME Keyring / libsecret
+  ".terraform.d", // credentials.tfrc.json (Terraform Cloud tokens)
+  ".vault-token", // HashiCorp Vault CLI token
+  // Shell history and rc files routinely contain exported tokens and pasted secrets.
+  ".bash_history",
+  ".zsh_history",
+  ".bashrc",
+  ".zshrc",
+  ".zshenv",
+  ".zprofile",
+  ".profile",
+  "Library", // macOS: Keychains, browser profiles, app containers (incl. the Bitwarden desktop vault)
 ];
 
 /** Absolute system paths that must never be uploaded. */
