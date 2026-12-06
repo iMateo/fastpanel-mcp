@@ -65,6 +65,12 @@ Security release. **39 tools** (unchanged). See [SECURITY.md](SECURITY.md) for t
   (`site_update` gained the optional parameter; `site_ssl_update`'s is optional with no
   default). If the panel does not report the field, they refuse instead of guessing. The value
   is shown in the dry-run preview.
+- **`site_backend_update` defaulted `manual_changes` to `false`** on `PUT
+  /api/sites/backend/{id}`. The parameter is now optional with no default; when omitted the
+  current value is sent: `main_backend.manual_changes` if the panel reports it, else the
+  site-level `manual_changes`, else `false` as before (not refused — which field the panel
+  returns for backends is not yet verified live). The dry-run preview shows the resolved value
+  and `manual_changes_source`.
 - **`site_files_upload` rewrote the whole destination tree.** It ran `chown -R` and
   `chmod 755/644` over everything under the destination, so a tenant's `secret.env` (600) or
   `run.sh` (750) became 644 after uploading an unrelated file. Now only entries the transfer

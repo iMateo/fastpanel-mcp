@@ -127,6 +127,33 @@ test("site_update keeps manual_changes and shows it in the preview", async () =>
   assert.equal(h.calls.put[1][1].manual_changes, false);
 });
 
+test("site_backend_update resolves manual_changes: explicit > main_backend > site > false", async () => {
+  const be = (extra) => ({ id: 42, type: "php", handler: "php_fpm", handler_version: "83", ...extra });
+  const preview = async (site, args = {}) => {
+    const h = harness({ site });
+    const r = await h.call("site_backend_update", { site_id: 1, dry_run: true, ...args });
+    assert.notEqual(r.isError, true, text(r));
+    const p = JSON.parse(text(r)).payload;
+    await h.call("site_backend_update", { site_id: 1, confirm: true, ...args });
+    assert.equal(h.calls.put[0][0], "/api/sites/backend/42");
+    assert.equal(h.calls.put[0][1].manual_changes, p.manual_changes, "preview and sent value differ");
+    assert.ok(!("manual_changes_source" in h.calls.put[0][1]), "source leaked into the payload");
+    return p;
+  };
+  let p = await preview({ manual_changes: false, main_backend: be({ manual_changes: true }) });
+  assert.equal(p.manual_changes, true);
+  assert.match(p.manual_changes_source, /main_backend/);
+  p = await preview({ manual_changes: true, main_backend: be({}) });
+  assert.equal(p.manual_changes, true);
+  assert.match(p.manual_changes_source, /current site manual_changes/);
+  p = await preview({ manual_changes: undefined, main_backend: be({}) });
+  assert.equal(p.manual_changes, false);
+  assert.match(p.manual_changes_source, /default false/);
+  p = await preview({ manual_changes: true, main_backend: be({ manual_changes: true }) }, { manual_changes: false });
+  assert.equal(p.manual_changes, false);
+  assert.match(p.manual_changes_source, /explicit/);
+});
+
 test("site_update refuses an index_dir in another tenant's home", async () => {
   const h = harness();
   for (const dir of ["/var/www/u2/data/www/other.test", "/var/www/u10/data/www/x", "/var/www/u1"]) {

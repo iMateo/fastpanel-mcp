@@ -1573,7 +1573,8 @@ export function registerTools(
 
   server.tool(
     "site_backend_update",
-    "Update backend settings of an existing site: PHP version, handler (php_fpm/fcgi), app file, port, socket path, env vars. Pass the SITE id (from sites_list) — this tool resolves the backend id internally (the API endpoint is PUT /api/sites/backend/{backend_id}, where backend_id = main_backend.id, NOT the site id; passing a site id there 404s). All settings except site_id are optional: omitted fields keep the site's current backend values (fetched via site_get). NOTE: this does NOT change the site's document root (site.index_dir) — nginx renders `root` from the site object, not the backend. Use site_update for docroot. WRITE — confirm:true required.",
+    "Update backend settings of an existing site: PHP version, handler (php_fpm/fcgi), app file, port, socket path, env vars. Pass the SITE id (from sites_list) — this tool resolves the backend id internally (the API endpoint is PUT /api/sites/backend/{backend_id}, where backend_id = main_backend.id, NOT the site id; passing a site id there 404s). All settings except site_id are optional: omitted fields keep the site's current backend values (fetched via site_get). NOTE: this does NOT change the site's document root (site.index_dir) — nginx renders `root` from the site object, not the backend. Use site_update for docroot. " +
+      "manual_changes: omitted = the CURRENT value is sent back (main_backend.manual_changes if the panel reports it, else the site-level manual_changes, else false as before — the dry-run preview shows the resolved value and its source). ⚠️ Passing manual_changes:false on a site/backend in manual mode can make the panel regenerate the config and DISCARD hand-written changes. WRITE — confirm:true required.",
     {
       site_id: z.number().int().positive().describe("Site id from sites_list (backend id is resolved automatically)"),
       type: z.enum(["php", "nodejs", "python"]).optional().describe("Backend runtime type (default: keep current)"),
@@ -1587,8 +1588,10 @@ export function registerTools(
       socket_path: z.string().optional().describe("Unix socket path for the backend (default: keep current)"),
       manual_changes: z
         .boolean()
-        .default(false)
-        .describe("Preserve manual changes to backend config"),
+        .optional()
+        .describe(
+          "Manual mode. Omit to keep the current value (recommended). false on a manual-mode site/backend can discard hand-written config.",
+        ),
       environment: z.array(z.string()).optional().describe("Env vars, e.g. ['KEY=val'] (default: keep current)"),
       work_dir: z.string().optional().describe("Working directory (default: keep current)"),
       confirm: z.boolean().default(false),
@@ -1610,7 +1613,9 @@ export function registerTools(
               socket_path?: string;
               environment?: string[];
               work_dir?: string;
+              manual_changes?: unknown;
             };
+            manual_changes?: unknown;
           };
         }>(`/api/sites/${site_id}`);
         const site = resp.data ?? {};
@@ -1621,6 +1626,26 @@ export function registerTools(
           );
         }
         const backendId = cur.id;
+        // Keep the current manual mode unless the caller chose one. The PUT targets the backend,
+        // so prefer the backend's own flag; fall back to the site's. Unlike the site tools we do
+        // not refuse when neither is reported (no live evidence which field the panel returns for
+        // backends) — we keep the pre-1.3.1 default false and say so in the preview.
+        let manual: boolean;
+        let manualSource: string;
+        if (rest.manual_changes !== undefined) {
+          manual = rest.manual_changes;
+          manualSource = "explicit argument";
+        } else if (typeof cur.manual_changes === "boolean") {
+          manual = cur.manual_changes;
+          manualSource = "current main_backend.manual_changes";
+        } else if (typeof site.manual_changes === "boolean") {
+          manual = site.manual_changes;
+          manualSource = "current site manual_changes (main_backend does not report it)";
+        } else {
+          manual = false;
+          manualSource =
+            "default false — the panel reported neither main_backend.manual_changes nor site manual_changes; pass manual_changes explicitly if the site is in manual mode";
+        }
         const payload = {
           type: rest.type ?? cur.type ?? "php",
           handler: rest.handler ?? cur.handler,
@@ -1629,7 +1654,7 @@ export function registerTools(
           port: rest.port ?? cur.port,
           socket_path: rest.socket_path ?? cur.socket_path,
           index_dir: site.index_dir,
-          manual_changes: rest.manual_changes,
+          manual_changes: manual,
           environment: rest.environment ?? cur.environment ?? [""],
           work_dir: rest.work_dir ?? cur.work_dir ?? "",
         };
@@ -1637,7 +1662,11 @@ export function registerTools(
         // Env var values often hold secrets (DB passwords, API keys): show only the names in
         // previews and logs. The real values still go to the panel.
         const shown = { ...payload, environment: redactEnv(payload.environment) };
-        const g = writeGuard({ confirm, dry_run }, `PUT ${path}`, { backend_id: backendId, ...shown });
+        const g = writeGuard({ confirm, dry_run }, `PUT ${path}`, {
+          backend_id: backendId,
+          ...shown,
+          manual_changes_source: manualSource,
+        });
         if (g.kind === "dry") return g.result;
         logWrite(`PUT ${path}`, shown);
         const data = await client.put(path, payload);
